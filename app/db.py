@@ -30,6 +30,22 @@ CREATE TABLE IF NOT EXISTS chunks (
     size        INTEGER NOT NULL,
     PRIMARY KEY (task_id, chunk_index)
 );
+
+CREATE TABLE IF NOT EXISTS redaction_jobs (
+    id              TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    state           TEXT NOT NULL DEFAULT 'processing'
+                    CHECK (state IN ('processing', 'ready', 'failed')),
+    error_reason    TEXT,
+    error_detail    TEXT,
+    entries         INTEGER,
+    log_lines       INTEGER,
+    bytes_in        INTEGER,
+    result_size     INTEGER,
+    result_sha256   TEXT,
+    created_at      TEXT NOT NULL,
+    finished_at     TEXT
+);
 """
 
 

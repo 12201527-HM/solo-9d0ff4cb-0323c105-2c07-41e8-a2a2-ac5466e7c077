@@ -32,8 +32,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from . import redact as redact_mod
 from . import storage as storage_mod
 from .db import connect, init_db
+from .redact import RedactionError, SourceVerifyError, build_redacted_zip
 from .storage import Storage
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
@@ -69,12 +71,67 @@ def _expected_chunk_size(task, index: int) -> int:
     return task["size"] - task["chunk_size"] * (task["total_chunks"] - 1)
 
 
+def _recover_redaction_jobs(storage: Storage) -> None:
+    """Resolve redaction jobs left over from a crash/restart.
+
+    A 'processing' row can only exist if the process died mid-run: the
+    artifact path is never populated before the row reaches a terminal
+    state, so the row is simply moved back to 'failed' and becomes
+    retryable. Orphaned files in redacted/ (no 'ready' row) are removed so
+    a failed/crashed attempt can never leave a downloadable copy behind.
+    """
+    conn = connect(storage.db_path)
+    try:
+        conn.execute(
+            "UPDATE redaction_jobs SET state = 'failed',"
+            " error_reason = 'interrupted',"
+            " error_detail = 'service restarted while processing; retryable',"
+            " finished_at = ? WHERE state = 'processing'",
+            (_now_iso(),),
+        )
+        ready = {
+            r["task_id"]
+            for r in conn.execute(
+                "SELECT task_id FROM redaction_jobs WHERE state = 'ready'"
+            ).fetchall()
+        }
+        if storage.redacted_dir.exists():
+            for p in storage.redacted_dir.iterdir():
+                if p.name not in ready:
+                    storage_mod.unlink_quiet(p)
+    finally:
+        conn.close()
+
+
+def redaction_payload(row) -> dict:
+    payload = {
+        "redaction_id": row["id"],
+        "task_id": row["task_id"],
+        "state": row["state"],
+        "error_reason": row["error_reason"],
+        "error_detail": row["error_detail"],
+        "entries": row["entries"],
+        "log_lines": row["log_lines"],
+        "bytes_in": row["bytes_in"],
+        "result_size": row["result_size"],
+        "result_sha256": row["result_sha256"],
+        "created_at": row["created_at"],
+        "finished_at": row["finished_at"],
+    }
+    if row["state"] == "ready":
+        payload["download_url"] = (
+            f"/api/tasks/{row['task_id']}/redacted/download"
+        )
+    return payload
+
+
 def create_app(data_dir=None) -> FastAPI:
     data_dir = Path(data_dir or os.environ.get("DATA_DIR", "data")).resolve()
     storage = Storage(data_dir)
     storage.ensure_dirs()
     init_db(storage.db_path)
     storage.cleanup_stale_tmp()
+    _recover_redaction_jobs(storage)
 
     app = FastAPI(title="Incident Package Uploader")
 
@@ -84,6 +141,11 @@ def create_app(data_dir=None) -> FastAPI:
         if row is None:
             raise HTTPException(404, "task not found")
         return row
+
+    def redaction_row(conn, task_id: str):
+        return conn.execute(
+            "SELECT * FROM redaction_jobs WHERE task_id = ?", (task_id,)
+        ).fetchone()
 
     def status_payload(conn, task) -> dict:
         rows = conn.execute(
@@ -109,6 +171,8 @@ def create_app(data_dir=None) -> FastAPI:
         }
         if task["state"] == "published":
             payload["download_url"] = f"/api/tasks/{task['id']}/download"
+        rjob = redaction_row(conn, task["id"])
+        payload["redaction"] = redaction_payload(rjob) if rjob else None
         return payload
 
     # ------------------------------------------------------------- API
@@ -151,22 +215,37 @@ def create_app(data_dir=None) -> FastAPI:
                 "SELECT t.*, (SELECT COUNT(*) FROM chunks c WHERE c.task_id = t.id)"
                 " AS received FROM tasks t ORDER BY created_at DESC"
             ).fetchall()
-            return {
-                "tasks": [
+            tasks = []
+            for r in rows:
+                item = {
+                    "task_id": r["id"],
+                    "filename": r["filename"],
+                    "size": r["size"],
+                    "sha256": r["sha256"],
+                    "total_chunks": r["total_chunks"],
+                    "received_count": r["received"],
+                    "state": r["state"],
+                    "created_at": r["created_at"],
+                    "published_at": r["published_at"],
+                }
+                rjob = redaction_row(conn, r["id"])
+                item["redaction"] = (
                     {
-                        "task_id": r["id"],
-                        "filename": r["filename"],
-                        "size": r["size"],
-                        "sha256": r["sha256"],
-                        "total_chunks": r["total_chunks"],
-                        "received_count": r["received"],
-                        "state": r["state"],
-                        "created_at": r["created_at"],
-                        "published_at": r["published_at"],
+                        "state": rjob["state"],
+                        "error_reason": rjob["error_reason"],
+                        "entries": rjob["entries"],
+                        "log_lines": rjob["log_lines"],
+                        "download_url": (
+                            f"/api/tasks/{r['id']}/redacted/download"
+                            if rjob["state"] == "ready"
+                            else None
+                        ),
                     }
-                    for r in rows
-                ]
-            }
+                    if rjob
+                    else None
+                )
+                tasks.append(item)
+            return {"tasks": tasks}
         finally:
             conn.close()
 
@@ -401,6 +480,193 @@ def create_app(data_dir=None) -> FastAPI:
             str(path),
             filename=task["filename"],
             media_type="application/octet-stream",
+        )
+
+    # ------------------------------------------------- redaction (脱敏副本)
+    @app.post("/api/tasks/{task_id}/redact")
+    def create_redaction(task_id: str):
+        # Same per-task lock as finalize: two processes/requests can never
+        # build two copies of the redacted package concurrently.
+        lock_file = open(storage.lock_path(task_id), "w")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            conn = connect(storage.db_path)
+            try:
+                task = get_task_or_404(conn, task_id)
+                if task["state"] != "published":
+                    raise HTTPException(
+                        409,
+                        f"source task is '{task['state']}';"
+                        " only a published package can be redacted",
+                    )
+                existing = redaction_row(conn, task_id)
+                if existing is not None and existing["state"] == "ready":
+                    return redaction_payload(existing)
+
+                source_path = storage.published_path(task_id)
+                if not source_path.exists():
+                    # Published file vanished: never run against a wrong file.
+                    raise HTTPException(500, "published source file missing on disk")
+
+                if existing is None:
+                    job_id = uuid.uuid4().hex
+                    conn.execute(
+                        "INSERT INTO redaction_jobs (id, task_id, state, created_at)"
+                        " VALUES (?,?, 'processing', ?)",
+                        (job_id, task_id, _now_iso()),
+                    )
+                else:
+                    # Retry after a previous failure / crash mid-run. Drop any
+                    # stale artifact so a rejected attempt leaves nothing behind.
+                    job_id = existing["id"]
+                    storage_mod.unlink_quiet(storage.redacted_path(task_id))
+                    conn.execute(
+                        "UPDATE redaction_jobs SET state = 'processing',"
+                        " error_reason = NULL, error_detail = NULL,"
+                        " entries = NULL, log_lines = NULL, bytes_in = NULL,"
+                        " result_size = NULL, result_sha256 = NULL,"
+                        " finished_at = NULL WHERE id = ?",
+                        (job_id,),
+                    )
+
+                try:
+                    data, result = build_redacted_zip(
+                        source_path, task["size"], task["sha256"]
+                    )
+                except SourceVerifyError as exc:
+                    # The registered copy itself fails verification: refuse,
+                    # keep the failure retryable once the source is restored.
+                    conn.execute(
+                        "UPDATE redaction_jobs SET state = 'failed',"
+                        " error_reason = ?, error_detail = ?, finished_at = ?"
+                        " WHERE id = ?",
+                        (exc.reason, exc.detail, _now_iso(), job_id),
+                    )
+                    raise HTTPException(
+                        409,
+                        f"source verification failed ({exc.reason}): {exc.detail}",
+                    )
+                except RedactionError as exc:
+                    # Bad archive content: reject the whole job, no artifact.
+                    conn.execute(
+                        "UPDATE redaction_jobs SET state = 'failed',"
+                        " error_reason = ?, error_detail = ?, finished_at = ?"
+                        " WHERE id = ?",
+                        (exc.reason, exc.detail, _now_iso(), job_id),
+                    )
+                    return JSONResponse(
+                        status_code=422,
+                        content={
+                            "state": "failed",
+                            "error_reason": exc.reason,
+                            "error_detail": exc.detail,
+                            "detail": "redaction rejected; no downloadable"
+                            " copy was produced",
+                        },
+                    )
+
+                # Persist via temp file + fsync + atomic rename; only then
+                # flip the row to 'ready'. A disk failure leaves neither an
+                # artifact nor a terminal 'ready' state, so retry is possible.
+                tmp = storage.tmp_dir / f".red-{uuid.uuid4().hex}"
+                final_path = storage.redacted_path(task_id)
+                final_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    with open(tmp, "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    # Defensive: the lock + state machine normally guarantee
+                    # this path does not exist yet on a retry.
+                    storage_mod.unlink_quiet(final_path)
+                    storage_mod.replace(str(tmp), str(final_path))
+                    storage_mod.fsync_dir(final_path.parent)
+                except OSError as exc:
+                    storage_mod.unlink_quiet(tmp)
+                    conn.execute(
+                        "UPDATE redaction_jobs SET state = 'failed',"
+                        " error_reason = 'disk_write_failed',"
+                        " error_detail = ?, finished_at = ? WHERE id = ?",
+                        (str(exc), _now_iso(), job_id),
+                    )
+                    raise HTTPException(500, f"disk write failed: {exc}")
+
+                conn.execute(
+                    "UPDATE redaction_jobs SET state = 'ready',"
+                    " error_reason = NULL, error_detail = NULL,"
+                    " entries = ?, log_lines = ?, bytes_in = ?,"
+                    " result_size = ?, result_sha256 = ?, finished_at = ?"
+                    " WHERE id = ?",
+                    (
+                        result.entries,
+                        result.log_lines,
+                        result.bytes_in,
+                        result.size,
+                        result.sha256,
+                        _now_iso(),
+                        job_id,
+                    ),
+                )
+                row = redaction_row(conn, task_id)
+                return redaction_payload(row)
+            finally:
+                conn.close()
+        finally:
+            lock_file.close()
+
+    @app.get("/api/tasks/{task_id}/redact")
+    def get_redaction(task_id: str):
+        conn = connect(storage.db_path)
+        try:
+            get_task_or_404(conn, task_id)
+            row = redaction_row(conn, task_id)
+            if row is None:
+                raise HTTPException(404, "no redaction job for this task")
+            return redaction_payload(row)
+        finally:
+            conn.close()
+
+    @app.get("/api/tasks/{task_id}/redacted/download")
+    def download_redacted(task_id: str):
+        conn = connect(storage.db_path)
+        try:
+            task = get_task_or_404(conn, task_id)
+            row = redaction_row(conn, task_id)
+            if row is None:
+                raise HTTPException(404, "no redaction job for this task")
+            if row["state"] != "ready":
+                raise HTTPException(
+                    409,
+                    f"redaction is '{row['state']}';"
+                    " no downloadable redacted copy",
+                )
+            filename = _sanitize_filename(task["filename"])
+        finally:
+            conn.close()
+
+        path = storage.redacted_path(task_id)
+        if not path.exists():
+            # DB says ready but the artifact is gone: do not serve a wrong
+            # file; mark the job failed so the operator can regenerate it.
+            conn = connect(storage.db_path)
+            try:
+                conn.execute(
+                    "UPDATE redaction_jobs SET state = 'failed',"
+                    " error_reason = 'artifact_missing',"
+                    " error_detail = 'redacted file missing on disk; retryable',"
+                    " finished_at = ? WHERE task_id = ? AND state = 'ready'",
+                    (_now_iso(), task_id),
+                )
+            finally:
+                conn.close()
+            raise HTTPException(
+                500, "redacted file missing on disk; please regenerate"
+            )
+        stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+        return FileResponse(
+            str(path),
+            filename=f"{stem}-redacted.zip",
+            media_type="application/zip",
         )
 
     @app.get("/", response_class=HTMLResponse)

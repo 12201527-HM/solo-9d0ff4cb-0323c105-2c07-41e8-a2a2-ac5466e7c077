@@ -1,4 +1,5 @@
 .venv
+.pyuser
 .git
 __pycache__
 *.pyc

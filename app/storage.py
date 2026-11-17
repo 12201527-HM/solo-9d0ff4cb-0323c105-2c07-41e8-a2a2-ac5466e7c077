@@ -57,11 +57,18 @@ class Storage:
         self.db_path = self.root / "uploader.db"
         self.chunks_dir = self.root / "chunks"
         self.published_dir = self.root / "published"
+        self.redacted_dir = self.root / "redacted"
         self.tmp_dir = self.root / "tmp"
         self.locks_dir = self.root / "locks"
 
     def ensure_dirs(self) -> None:
-        for d in (self.chunks_dir, self.published_dir, self.tmp_dir, self.locks_dir):
+        for d in (
+            self.chunks_dir,
+            self.published_dir,
+            self.redacted_dir,
+            self.tmp_dir,
+            self.locks_dir,
+        ):
             d.mkdir(parents=True, exist_ok=True)
 
     def chunk_path(self, task_id: str, index: int) -> Path:
@@ -69,6 +76,9 @@ class Storage:
 
     def published_path(self, task_id: str) -> Path:
         return self.published_dir / task_id
+
+    def redacted_path(self, task_id: str) -> Path:
+        return self.redacted_dir / task_id
 
     def lock_path(self, task_id: str) -> Path:
         return self.locks_dir / f"{task_id}.lock"
@@ -80,7 +90,7 @@ class Storage:
         that a concurrently running process is about to rename.
         """
         now = time.time()
-        for pattern in (".tmp-*", ".pub-*"):
+        for pattern in (".tmp-*", ".pub-*", ".red-*"):
             for p in self.tmp_dir.glob(pattern):
                 try:
                     if now - p.stat().st_mtime > max_age_sec:

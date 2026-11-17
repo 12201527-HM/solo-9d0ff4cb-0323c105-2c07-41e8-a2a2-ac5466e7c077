@@ -2,17 +2,22 @@
 
 Covers: concurrent chunk uploads (incl. duplicate and conflicting content),
 concurrent finalize from both processes, kill/restart mid-upload, and that
-published packages remain downloadable after restarts.
+published packages remain downloadable after restarts. Also covers
+cross-process concurrent redaction (one artifact only), redaction restart
+recovery, and redaction rejections over real HTTP.
 
 Run:  .venv/bin/python -m pytest tests/test_live.py -v
 """
 import hashlib
+import io
+import json
 import os
 import random
 import socket
 import subprocess
 import sys
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -199,4 +204,145 @@ def test_concurrent_duplicate_same_chunk_across_processes(tmp_path):
             assert client.get(f"{s1.base}/api/tasks/{tid}/download").content == data
     finally:
         s1.stop()
+        s2.stop()
+
+
+# ------------------------------------------------------------ redaction live
+
+def make_zip(entries: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in entries.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def publish_zip(client: httpx.Client, base: str, blob: bytes) -> str:
+    r = client.post(f"{base}/api/tasks", json={
+        "filename": "diag.zip", "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()})
+    assert r.status_code == 201, r.text
+    tid = r.json()["task_id"]
+    total = (len(blob) + CHUNK - 1) // CHUNK
+    for i in range(total):
+        rr = client.put(f"{base}/api/tasks/{tid}/chunks/{i}",
+                        content=blob[i * CHUNK:(i + 1) * CHUNK])
+        assert rr.status_code == 200, rr.text
+    fr = client.post(f"{base}/api/tasks/{tid}/finalize")
+    assert fr.status_code == 200, fr.text
+    return tid
+
+
+def test_redaction_concurrent_across_processes_single_artifact(tmp_path):
+    """Two processes race the redaction POST: one complete registered copy."""
+    data_dir = tmp_path / "data"
+    s1, s2 = Server(data_dir, tmp_path), Server(data_dir, tmp_path)
+    try:
+        s1.wait_ready()
+        s2.wait_ready()
+        blob = make_zip({
+            "a.jsonl": json.dumps({"token": "secret", "n": 1}).encode() + b"\n",
+            "b.jsonl": json.dumps({"PASSWORD": "p"}).encode() + b"\n",
+            "note.txt": b"excluded attachment",
+        })
+        with httpx.Client(timeout=30) as client:
+            tid = publish_zip(client, s1.base, blob)
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(client.post, f"{b}/api/tasks/{tid}/redact")
+                        for b in (s1.base, s2.base, s1.base, s2.base)]
+                results = [f.result() for f in futs]
+            assert all(r.status_code == 200 for r in results), [r.text for r in results]
+            ids = {r.json()["redaction_id"] for r in results}
+            assert len(ids) == 1
+
+            # Exactly one artifact on disk, downloadable from both processes.
+            redacted = list((data_dir / "redacted").iterdir())
+            assert len(redacted) == 1
+            for base in (s1.base, s2.base):
+                dl = client.get(f"{base}/api/tasks/{tid}/redacted/download")
+                assert dl.status_code == 200
+                with zipfile.ZipFile(io.BytesIO(dl.content)) as z:
+                    assert sorted(z.namelist()) == ["a.jsonl", "b.jsonl"]
+                    line = json.loads(z.read("a.jsonl").strip())
+                    assert line["token"] == "[REDACTED]"
+            # Original package remains intact and downloadable.
+            assert client.get(f"{s2.base}/api/tasks/{tid}/download").content == blob
+    finally:
+        s1.stop()
+        s2.stop()
+
+
+def test_redaction_rejection_then_retry_after_restart(tmp_path):
+    """Bad JSONL is rejected over HTTP with no copy; restart keeps it retryable."""
+    data_dir = tmp_path / "data"
+    s1 = Server(data_dir, tmp_path)
+    try:
+        s1.wait_ready()
+        with httpx.Client(timeout=30) as client:
+            bad = make_zip({"a.jsonl": b"{}\nnot-json\n"})
+            tid = publish_zip(client, s1.base, bad)
+            r = client.post(f"{s1.base}/api/tasks/{tid}/redact")
+            assert r.status_code == 422
+            assert r.json()["error_reason"] == "bad_log"
+            assert not (data_dir / "redacted" / tid).exists()
+            assert client.get(
+                f"{s1.base}/api/tasks/{tid}/redacted/download").status_code == 409
+    finally:
+        s1.kill()
+
+    s2 = Server(data_dir, tmp_path)
+    try:
+        s2.wait_ready()
+        with httpx.Client(timeout=30) as client:
+            # Failed state survives restart; retrying the same bad source
+            # still refuses, with no downloadable artifact.
+            r = client.post(f"{s2.base}/api/tasks/{tid}/redact")
+            assert r.status_code == 422 and r.json()["error_reason"] == "bad_log"
+            assert not (data_dir / "redacted" / tid).exists()
+            # A 'processing' crash is recovered into retryable failed state.
+            import sqlite3
+            conn = sqlite3.connect(data_dir / "uploader.db")
+            conn.execute(
+                "UPDATE redaction_jobs SET state = 'processing' WHERE task_id = ?",
+                (tid,))
+            conn.commit()
+            conn.close()
+    finally:
+        s2.kill()
+
+    s3 = Server(data_dir, tmp_path)
+    try:
+        s3.wait_ready()
+        with httpx.Client(timeout=30) as client:
+            st = client.get(f"{s3.base}/api/tasks/{tid}/redact").json()
+            assert st["state"] == "failed" and st["error_reason"] == "interrupted"
+            r = client.post(f"{s3.base}/api/tasks/{tid}/redact")
+            assert r.status_code == 422  # content still bad, still no copy
+            assert not (data_dir / "redacted" / tid).exists()
+    finally:
+        s3.stop()
+
+
+def test_redaction_ready_survives_restart(tmp_path):
+    data_dir = tmp_path / "data"
+    s1 = Server(data_dir, tmp_path)
+    try:
+        s1.wait_ready()
+        with httpx.Client(timeout=30) as client:
+            blob = make_zip({"a.jsonl": b'{"authorization": "Bearer z"}\n'})
+            tid = publish_zip(client, s1.base, blob)
+            r = client.post(f"{s1.base}/api/tasks/{tid}/redact")
+            assert r.status_code == 200 and r.json()["state"] == "ready"
+    finally:
+        s1.kill()
+
+    s2 = Server(data_dir, tmp_path)
+    try:
+        s2.wait_ready()
+        with httpx.Client(timeout=30) as client:
+            dl = client.get(f"{s2.base}/api/tasks/{tid}/redacted/download")
+            assert dl.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(dl.content)) as z:
+                assert json.loads(z.read("a.jsonl").strip()) == {
+                    "authorization": "[REDACTED]"}
+    finally:
         s2.stop()

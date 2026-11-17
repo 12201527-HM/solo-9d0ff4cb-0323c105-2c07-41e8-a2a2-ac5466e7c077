@@ -23,6 +23,8 @@
   .st-uploading { background: #f0ad4e22; color: #b87a10; border: 1px solid #b87a1088; }
   .st-published { background: #2e7d3222; color: #2e7d32; border: 1px solid #2e7d3288; }
   .st-failed    { background: #c6282822; color: #c62828; border: 1px solid #c6282888; }
+  .st-processing { background: #1565c022; color: #1565c0; border: 1px solid #1565c088; }
+  .st-ready     { background: #2e7d3222; color: #2e7d32; border: 1px solid #2e7d3288; }
   .task { border: 1px solid #8884; border-radius: 8px; padding: 12px; margin: 10px 0; }
   .bar { height: 8px; background: #8883; border-radius: 4px; overflow: hidden; margin: 6px 0; }
   .bar > div { height: 100%; background: #2e7d32; width: 0; transition: width .2s; }
@@ -39,6 +41,9 @@
 <h1>事故诊断包上传（1 MiB 分块 · 断点续传 · 校验后发布）</h1>
 <p class="muted">创建任务时提交文件大小与 SHA-256；分块上传，刷新或重开页面后可查看已收分块并补齐；
 提交完成时服务端核对分块、总大小与摘要，全部通过才开放下载。摘要不符将拒绝发布，需重新创建任务。</p>
+<p class="muted">已发布的原包可生成<b>脱敏副本</b>：仅收集 ZIP 内的 <code>.jsonl</code> 条目，逐行解析 JSON，
+将任意层级键名（不区分大小写）为 <code>token</code> / <code>password</code> / <code>authorization</code> 的值替换为
+<code>[REDACTED]</code>；其他附件不进入新包。遇到重复或越界路径、加密条目、坏日志、累计解压超过 32 MiB 将拒绝生成且不留下副本。</p>
 
 <section>
   <h2>1. 选择文件并创建任务</h2>
@@ -188,6 +193,37 @@ async function finalizeTask(taskId) {
   await refreshTasks();
 }
 
+function redactionBlock(t) {
+  const r = t.redaction;
+  if (!r) {
+    return `<div class="row"><button id="rd-${t.task_id}">生成脱敏副本（仅 .jsonl）</button></div>`;
+  }
+  if (r.state === "processing") {
+    return `<div class="row"><span class="badge st-processing">脱敏处理中</span></div>`;
+  }
+  if (r.state === "ready") {
+    const detail = `${r.entries} 个 .jsonl 条目 · ${r.log_lines} 行日志 · ${fmtSize(r.result_size || 0)}`;
+    return `<div class="row"><span class="badge st-ready">脱敏完成</span>
+      <a class="dl" href="/api/tasks/${t.task_id}/redacted/download">下载脱敏副本</a>
+      <span class="muted">${detail}</span></div>`;
+  }
+  // failed
+  return `<div class="row"><span class="badge st-failed">脱敏被拒绝</span>
+    <button id="rd-${t.task_id}">重试生成</button>
+    <span class="msg err" style="margin-top:0">${r.error_reason ? r.error_reason : ""}${r.error_detail ? "：" + r.error_detail : ""}</span></div>`;
+}
+
+async function createRedaction(taskId) {
+  const btn = document.querySelector(`#rd-${taskId}`);
+  if (btn) btn.disabled = true;
+  try {
+    await api("POST", `/api/tasks/${taskId}/redact`);
+  } catch (e) {
+    alert("脱敏生成失败: " + e.message + (e.data && e.data.error_detail ? "\n" + e.data.error_detail : ""));
+  }
+  await refreshTasks();
+}
+
 function taskCard(t) {
   const div = document.createElement("div");
   div.className = "task";
@@ -203,9 +239,10 @@ function taskCard(t) {
       ${t.state === "uploading" ? `
         <label>选择文件续传 <input type="file" id="re-${t.task_id}" style="display:none"></label>
         <button id="fin-${t.task_id}">提交完成</button>` : ""}
-      ${t.state === "published" ? `<a class="dl" href="/api/tasks/${t.task_id}/download">下载 ${t.filename}</a>` : ""}
+      ${t.state === "published" ? `<a class="dl" href="/api/tasks/${t.task_id}/download">下载原包 ${t.filename}</a>` : ""}
       ${t.state === "failed" ? `<span class="msg err">摘要校验未通过，已拒绝发布，请重新创建任务。</span>` : ""}
     </div>
+    ${t.state === "published" ? redactionBlock(t) : ""}
     <div class="msg" id="msg-${t.task_id}"></div>`;
   if (t.state === "uploading") {
     div.querySelector(`#re-${t.task_id}`).onchange = ev => {
@@ -214,6 +251,8 @@ function taskCard(t) {
     };
     div.querySelector(`#fin-${t.task_id}`).onclick = () => finalizeTask(t.task_id);
   }
+  const rdBtn = div.querySelector(`#rd-${t.task_id}`);
+  if (rdBtn) rdBtn.onclick = () => createRedaction(t.task_id);
   return div;
 }
 
